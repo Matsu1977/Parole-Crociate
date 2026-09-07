@@ -424,7 +424,10 @@ export default function Game() {
         onChange={(e) => handleLetter(e.target.value)}
         onKeyDown={onKeyDown}
         autoComplete="off"
+        autoCorrect="off"
         autoCapitalize="characters"
+        spellCheck={false}
+        inputMode="text"
         className="fixed opacity-0 pointer-events-none"
         style={{ top: 0, left: 0, width: 1, height: 1 }}
       />
