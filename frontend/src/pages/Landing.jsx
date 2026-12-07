@@ -22,6 +22,10 @@ export default function Landing() {
       toast.error("Inserisci il tuo nome");
       return;
     }
+    if (name.trim().length > 24) {
+      toast.error("Nome troppo lungo: massimo 24 caratteri");
+      return;
+    }
     setLoading(true);
     try {
       if (mode === "crea") {
@@ -126,6 +130,7 @@ export default function Landing() {
               <input
                 data-testid="name-input"
                 value={name}
+                maxLength={24}
                 onChange={(e) => setName(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && go()}
                 placeholder="es. Mamma"
