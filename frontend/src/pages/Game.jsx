@@ -24,6 +24,7 @@ export default function Game() {
   const [loading, setLoading] = useState(true);
 
   const inputRef = useRef(null);
+  const entriesRef = useRef({});
   const pendingRef = useRef(new Map());
   const lastFocusRef = useRef(0);
   const puzzleReadyRef = useRef(false);
@@ -148,37 +149,55 @@ export default function Game() {
   useEffect(() => {
     if (!player) return;
     let stop = false;
+    let timer = null;
+    let errors = 0;
     const poll = async () => {
-      try {
-        const st = await getState(code, player.id);
-        if (stop) return;
-        if (st.puzzle_ready && !puzzleReadyRef.current) {
-          loadPuzzle();
-        }
-        const server = st.entries || {};
-        const merged = { ...server };
-        const nowT = Date.now();
-        for (const [k, v] of pendingRef.current) {
-          if (nowT - v.ts > 2500) {
-            pendingRef.current.delete(k);
-            continue;
+      if (stop) return;
+      let delay = 1200;
+      if (!document.hidden) {
+        try {
+          const st = await getState(code, player.id);
+          if (stop) return;
+          errors = 0;
+          if (st.status === "generating" || st.status === "error") {
+            // A new puzzle is coming (or generation failed): forget the old
+            // one so BOTH clients load the fresh puzzle when it is ready.
+            if (puzzleReadyRef.current) {
+              puzzleReadyRef.current = false;
+              setPuzzle(null);
+              setSelected(null);
+            }
           }
-          if (v.letter) merged[k] = { letter: v.letter, playerId: player.id };
-          else delete merged[k];
+          if (st.puzzle_ready && !puzzleReadyRef.current) {
+            loadPuzzle();
+          }
+          const server = st.entries || {};
+          const merged = { ...server };
+          const nowT = Date.now();
+          for (const [k, v] of pendingRef.current) {
+            if (nowT - v.ts > 2500) {
+              pendingRef.current.delete(k);
+              continue;
+            }
+            if (v.letter) merged[k] = { letter: v.letter, playerId: player.id };
+            else delete merged[k];
+          }
+          entriesRef.current = merged;
+          setEntries(merged);
+          setPlayers(st.players || []);
+          setStatus(st.status);
+        } catch (e) {
+          errors += 1;
+          delay = Math.min(1200 * 2 ** errors, 5000);
+          console.debug("Polling stato non riuscito, riprovo", e?.message);
         }
-        setEntries(merged);
-        setPlayers(st.players || []);
-        setStatus(st.status);
-      } catch (e) {
-        // transient network/polling error; will retry on next interval
-        console.debug("Polling stato non riuscito, riprovo", e?.message);
       }
+      timer = setTimeout(poll, delay);
     };
     poll();
-    const id = setInterval(poll, 1200);
     return () => {
       stop = true;
-      clearInterval(id);
+      if (timer) clearTimeout(timer);
     };
   }, [player, code, loadPuzzle]);
 
@@ -223,11 +242,21 @@ export default function Game() {
     (r, c, letter) => {
       const k = key(r, c);
       const val = { letter, playerId: player.id };
+      entriesRef.current = { ...entriesRef.current, [k]: val };
       setEntries((prev) => ({ ...prev, [k]: val }));
       pendingRef.current.set(k, { letter, ts: Date.now() });
       setPoppedKey(k);
       setTimeout(() => setPoppedKey((p) => (p === k ? null : p)), 160);
-      setCell(code, player.id, r, c, letter).catch(() => {});
+      setCell(code, player.id, r, c, letter).catch(() => {
+        pendingRef.current.delete(k);
+        setEntries((prev) => {
+          const n = { ...prev };
+          if (n[k]?.letter === letter) delete n[k];
+          entriesRef.current = n;
+          return n;
+        });
+        toast.error("Lettera non salvata: controllo la connessione e riprovo.");
+      });
     },
     [player, code]
   );
@@ -238,10 +267,22 @@ export default function Game() {
       setEntries((prev) => {
         const n = { ...prev };
         delete n[k];
+        entriesRef.current = n;
         return n;
       });
+      const previous = entriesRef.current[k];
       pendingRef.current.set(k, { letter: "", ts: Date.now() });
-      setCell(code, player.id, r, c, "").catch(() => {});
+      setCell(code, player.id, r, c, "").catch(() => {
+        pendingRef.current.delete(k);
+        if (previous) {
+          setEntries((prev) => {
+            const n = { ...prev, [k]: previous };
+            entriesRef.current = n;
+            return n;
+          });
+        }
+        toast.error("Cancellazione non salvata: controllo la connessione e riprovo.");
+      });
     },
     [player, code]
   );
@@ -371,13 +412,34 @@ export default function Game() {
       <div className="min-h-screen relative flex flex-col items-center justify-center px-6 text-center">
         <div className="paper-texture absolute inset-0 z-0" />
         <div className="relative z-10 fade-up max-w-lg">
-          <Loader2 className="animate-spin text-[#c05c48] mx-auto" size={32} />
-          <h1 className="font-serif text-4xl sm:text-5xl text-[#2c2a29] mt-6">
-            Sto componendo il cruciverba
-          </h1>
-          <p className="text-[#5c5856] mt-3 leading-relaxed">
-            Un grande schema con definizioni di alto livello. Ci vogliono pochi istanti.
-          </p>
+          {status === "error" ? (
+            <>
+              <h1 className="font-serif text-4xl sm:text-5xl text-[#2c2a29] mt-6">
+                Non sono riuscito a comporre il cruciverba
+              </h1>
+              <p className="text-[#5c5856] mt-3 leading-relaxed">
+                Qualcosa è andato storto durante la preparazione. Riprova: di solito basta un altro tentativo.
+              </p>
+              <button
+                data-testid="retry-puzzle-button"
+                onClick={startNew}
+                className="mt-8 inline-flex items-center gap-2 rounded-full bg-[#2c2a29] hover:bg-[#5c5856] text-[#f9f6f0] px-7 py-3 text-sm transition-colors"
+              >
+                <Sparkles size={16} />
+                Riprova
+              </button>
+            </>
+          ) : (
+            <>
+              <Loader2 className="animate-spin text-[#c05c48] mx-auto" size={32} />
+              <h1 className="font-serif text-4xl sm:text-5xl text-[#2c2a29] mt-6">
+                Sto componendo il cruciverba
+              </h1>
+              <p className="text-[#5c5856] mt-3 leading-relaxed">
+                Un grande schema con definizioni di alto livello. Ci vogliono pochi istanti.
+              </p>
+            </>
+          )}
 
           <div className="mt-10 inline-flex flex-col items-center gap-4 rounded-lg bg-[#ffffff] border border-[#d6cec2] px-8 py-6">
             <span className="font-mono text-[0.7rem] tracking-[0.3em] uppercase text-[#8a8481]">
