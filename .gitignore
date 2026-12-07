@@ -86,3 +86,11 @@ android-sdk/
 credentials.json
 *.key
 .credentials
+
+# Local work files
+.emergent/
+test_reports/
+
+# Keep env templates tracked
+!.env.example
+!**/.env.example
