@@ -1,7 +1,11 @@
 import json
+import logging
 import os
 import random
 import time
+from collections import Counter
+
+logger = logging.getLogger(__name__)
 
 ROOT = os.path.dirname(__file__)
 
@@ -10,6 +14,14 @@ _MASK = None    # {L: {(pos,ch): int_bitmask}}
 _FULL = None    # {L: int full mask}
 _DEFINED_COUNT = None  # {L: how many of _WORDS[L] have a real definition} (used as a 1-level group bound)
 _CLUES_SET = None  # set of words that have a real definition
+_CLUE_TEXT = {}  # word -> definition text
+_GENERIC_CLUES = set()  # definition texts shared by >100 words (e.g. proper names)
+_SPECIFIC_SET = set()  # words whose definition is specific, not a generic filler
+
+
+def generic_clue_texts() -> set:
+    _load()
+    return set(_GENERIC_CLUES)
 _CAP = 200000
 _DIFFICULTY = None  # {word: tier}
 _TIER_ORDER = ["facilissima", "facile", "media", "alta", "altissima"]
@@ -45,15 +57,19 @@ def _load() -> None:
     clues_path = os.path.join(ROOT, "data", "clues_by_word.json")
     if os.path.exists(clues_path):
         with open(clues_path, encoding="utf-8") as f:
-            _CLUES_SET = set(json.load(f).keys())
+            _CLUE_TEXT.update(json.load(f))
+        _CLUES_SET = set(_CLUE_TEXT.keys())
+        counts = Counter(_CLUE_TEXT.values())
+        _GENERIC_CLUES.update(t for t, n in counts.items() if n > 100)
+        _SPECIFIC_SET.update(w for w, t in _CLUE_TEXT.items() if t not in _GENERIC_CLUES)
     else:
         _CLUES_SET = set()
 
     _WORDS, _MASK, _FULL, _DEFINED_COUNT = {}, {}, {}, {}
     for k, lst in raw.items():
         L = int(k)
-        defined = [w for w in lst if w in _CLUES_SET]
-        undefined = [w for w in lst if w not in _CLUES_SET]
+        defined = [w for w in lst if w in _SPECIFIC_SET]
+        undefined = [w for w in lst if w not in _SPECIFIC_SET]
         if len(undefined) > _CAP:
             undefined = random.sample(undefined, _CAP)
         # Le parole con una definizione vera vengono provate per prime dal
@@ -105,7 +121,7 @@ def _pool_for_difficulty(difficulty: str):
         g1, g2, g3, g4 = [], [], [], []
         for w in lst:
             tier_ok = _DIFFICULTY.get(w, "altissima") in allowed_tiers
-            defined = w in _CLUES_SET
+            defined = w in _SPECIFIC_SET
             if tier_ok and defined:
                 g1.append(w)
             elif tier_ok:
@@ -327,6 +343,12 @@ def _attempt(slots, neighbors, lens, masks, node_limit, words_by_len=None, full_
         rest = [i for i in ids if i >= prev]
         random.shuffle(rest)
         ordered_ids.extend(rest)
+        # Definizioni duplicate: le parole la cui definizione e' gia' usata
+        # da una parola piazzata finiscono in fondo, cosi' il primo tentativo
+        # di solito basta e non serve rigenerare l'intero schema.
+        used_texts = {_CLUE_TEXT.get(w) for w in filled.values()}
+        if used_texts:
+            ordered_ids.sort(key=lambda i: _CLUE_TEXT.get(words[i]) in used_texts)
         nb = neighbors[best]
         for cid in ordered_ids:
             w = words[cid]
@@ -434,10 +456,10 @@ def _assemble(R, C, blocked, slots, filled):
 
 _GRID_SIZE_BY_DIFFICULTY = {
     "facilissima": 9,
-    "facile": 11,
-    "media": 9,
-    "alta": 10,
-    "altissima": 11,
+    "facile": 10,
+    "media": 11,
+    "alta": 12,
+    "altissima": 13,
 }
 
 
@@ -448,6 +470,7 @@ def build_italian_crossword(R: int = None, C: int = None, total_budget: float = 
     C = C or size
     words_by_len, mask_by_len, full_by_len, group_bounds_by_len = _pool_for_difficulty(difficulty)
     deadline = time.time() + total_budget
+    dup_candidate = None
     while time.time() < deadline:
         blocked = gen_pattern(R, C, min_run=min_run, max_run=max_run)
         if not blocked:
@@ -464,8 +487,22 @@ def build_italian_crossword(R: int = None, C: int = None, total_budget: float = 
             group_bounds_by_len=group_bounds_by_len,
         )
         if filled is not None:
-            return _assemble(R, C, blocked, slots, filled)
-    return None
+            puzzle = _assemble(R, C, blocked, slots, filled)
+            # Obiettivo: nessuna definizione duplicata nello stesso schema.
+            # Se il primo schema trovato ne ha, lo teniamo da parte e
+            # riproviamo finche' c'e' budget; alla peggio vale quello.
+            texts = [_CLUE_TEXT.get(e["answer"], "") for e in puzzle["across"] + puzzle["down"]]
+            if len(texts) == len(set(texts)):
+                logger.info(
+                    "Built %sx%s difficulty=%s words=%s duplicates=0 in %.1fs",
+                    R, C, difficulty, len(texts), time.time() - (deadline - total_budget),
+                )
+                return puzzle
+            if dup_candidate is None:
+                dup_candidate = puzzle
+    if dup_candidate is not None:
+        logger.warning("Returning puzzle with duplicated clue texts for %sx%s difficulty=%s", R, C, difficulty)
+    return dup_candidate
 
 
 if __name__ == "__main__":
