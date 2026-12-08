@@ -455,15 +455,20 @@ app.include_router(api_router)
 _cors_env = os.environ.get("CORS_ORIGINS")
 if _cors_env:
     _cors_origins = [o.strip() for o in _cors_env.split(",") if o.strip()]
+    _cors_origin_regex = None
 else:
-    # Development default: only the local frontend. In production set
-    # CORS_ORIGINS to the real frontend origin(s).
+    # Development default: the local frontend plus this project's Vercel
+    # domains. Vercel issues a new deployment URL on every deploy, so the
+    # project's *.vercel.app origins are matched by regex; in production
+    # CORS_ORIGINS can still override with an exact list.
     _cors_origins = ["http://localhost:3000"]
+    _cors_origin_regex = r"https://parole-crociate(-[a-z0-9-]+)?\.vercel\.app"
 
 app.add_middleware(
     CORSMiddleware,
     allow_credentials="*" not in _cors_origins,
     allow_origins=_cors_origins,
+    allow_origin_regex=_cors_origin_regex,
     allow_methods=["*"],
     allow_headers=["*"],
 )
