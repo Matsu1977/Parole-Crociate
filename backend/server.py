@@ -453,16 +453,14 @@ async def new_puzzle(code: str, x_player_token: str = Header(default="")):
 app.include_router(api_router)
 
 _cors_env = os.environ.get("CORS_ORIGINS")
+_cors_origins = ["http://localhost:3000"]
 if _cors_env:
-    _cors_origins = [o.strip() for o in _cors_env.split(",") if o.strip()]
-    _cors_origin_regex = None
-else:
-    # Development default: the local frontend plus this project's Vercel
-    # domains. Vercel issues a new deployment URL on every deploy, so the
-    # project's *.vercel.app origins are matched by regex; in production
-    # CORS_ORIGINS can still override with an exact list.
-    _cors_origins = ["http://localhost:3000"]
-    _cors_origin_regex = r"https://parole-crociate(-[a-z0-9-]+)?\.vercel\.app"
+    # CORS_ORIGINS can only ADD origins, never replace the defaults below:
+    # a stale value once locked the production frontend out entirely.
+    _cors_origins += [o.strip() for o in _cors_env.split(",") if o.strip()]
+# Vercel issues a new deployment URL on every deploy, so this project's
+# *.vercel.app origins are always matched by regex.
+_cors_origin_regex = r"https://parole-crociate(-[a-z0-9-]+)?\.vercel\.app"
 
 app.add_middleware(
     CORSMiddleware,
