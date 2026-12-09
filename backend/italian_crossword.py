@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import os
 import random
 import time
@@ -261,6 +262,304 @@ def gen_pattern(R: int, C: int, density: float = 0.12, min_run: int = 4, max_run
     return None
 
 
+# ---------------------------------------------------------------------------
+# Schemi classici per "alta" (12x12) e "altissima" (13x13).
+#
+# Il vecchio gen_pattern si limita a spezzare le corse troppo lunghe con il
+# minimo indispensabile di nere: il risultato e' rado, con muri di nere e
+# grandi vuoti. Uno schema classico invece ha:
+#   - simmetria di rotazione a 180 gradi;
+#   - densita' delle nere controllata (15-20%);
+#   - nere distribuite senza macchie (limiti per riga/colonna, niente blocchi
+#     2x2, niente barre da 4+, barre da 3 solo ancorate al bordo: con
+#     min_run >= 3 sono strutturalmente necessarie vicino ai bordi);
+#   - nessuna corsa bianca piu' corta di min_run (ogni casella e' incrociata
+#     da una parola orizzontale e una verticale) ne' piu' lunga di max_run;
+#   - bianche tutte connesse.
+# ---------------------------------------------------------------------------
+
+def _no_black_blobs(R: int, C: int, blocked: set) -> bool:
+    """Regole anti-macchia sulle nere: niente quadrati 2x2, niente barre da
+    4 o piu', barre da 3 solo se ancorate al bordo della griglia."""
+    for (r, c) in blocked:
+        if (r + 1, c) in blocked and (r, c + 1) in blocked and (r + 1, c + 1) in blocked:
+            return False
+    for r in range(R):
+        run = start = 0
+        for c in range(C + 1):
+            if c < C and (r, c) in blocked:
+                if run == 0:
+                    start = c
+                run += 1
+            else:
+                if run >= 4 or (run == 3 and start != 0 and start + run != C):
+                    return False
+                run = 0
+    for c in range(C):
+        run = start = 0
+        for r in range(R + 1):
+            if r < R and (r, c) in blocked:
+                if run == 0:
+                    start = r
+                run += 1
+            else:
+                if run >= 4 or (run == 3 and start != 0 and start + run != R):
+                    return False
+                run = 0
+    return True
+
+
+def _symmetric_pairs(R: int, C: int) -> list:
+    """Le celle della griglia raggruppate in coppie a simmetria 180 gradi
+    (la cella centrale di una griglia dispari forma una coppia da sola)."""
+    seen = set()
+    pairs = []
+    for r in range(R):
+        for c in range(C):
+            if (r, c) in seen:
+                continue
+            sym = (R - 1 - r, C - 1 - c)
+            seen.add((r, c))
+            seen.add(sym)
+            pairs.append(frozenset({(r, c), sym}))
+    return pairs
+
+
+def gen_classic_pattern(R: int, C: int, min_run: int = 3, max_run: int = 8,
+                        density_lo: float = 0.15, density_hi: float = 0.20,
+                        restarts: int = 200) -> set | None:
+    """Genera una mappa di nere 'classica': simmetria 180 gradi, densita'
+    nella fascia density_lo..density_hi, distribuzione equilibrata.
+
+    Fase A: spezza ogni corsa bianca piu' lunga di max_run (copertura di
+    tutte le righe/colonne, come in gen_pattern ma senza fermarsi alla prima
+    corsa non spezzabile: vicino ai bordi una corsa puo' richiedere prima la
+    barra ancorata al bordo nella corsa adiacente).
+    Fase B: aggiunge coppie simmetriche finche' la densita' non entra nella
+    fascia voluta, sempre rispettando i vincoli anti-macchia.
+    """
+    total = R * C
+    lo = math.ceil(density_lo * total)
+    hi = math.floor(density_hi * total)
+    row_cap = max(2, round(0.31 * C))
+    col_cap = max(2, round(0.31 * R))
+    all_pairs = _symmetric_pairs(R, C)
+    for _ in range(restarts):
+        blocked = set()
+        row_cnt = [0] * R
+        col_cnt = [0] * C
+
+        def try_add(cells, cap):
+            nonlocal blocked
+            if cells & blocked or len(blocked) + len(cells) > cap:
+                return False
+            if any(row_cnt[x] >= row_cap for x, _ in cells) or \
+               any(col_cnt[y] >= col_cap for _, y in cells):
+                return False
+            trial = blocked | cells
+            if not _short_ok(R, C, trial, min_run) or not _no_black_blobs(R, C, trial) \
+               or not _connected(R, C, trial):
+                return False
+            blocked = trial
+            for x, y in cells:
+                row_cnt[x] += 1
+                col_cnt[y] += 1
+            return True
+
+        # Fase A: copertura — spezza tutte le corse troppo lunghe.
+        ok = True
+        for _pass in range(80):
+            longs = _long_runs(R, C, blocked, max_run)
+            if not longs:
+                break
+            random.shuffle(longs)
+            progressed = False
+            for run in longs:
+                L = len(run)
+                positions = list(range(min_run, L - min_run + 1))
+                random.shuffle(positions)
+                for p in positions:
+                    cell = run[p]
+                    if try_add({cell, (R - 1 - cell[0], C - 1 - cell[1])}, hi):
+                        progressed = True
+                        break
+                if progressed:
+                    break
+            if not progressed:
+                ok = False
+                break
+        if not ok or _long_runs(R, C, blocked, max_run):
+            continue
+        # Fase B: densita' — aggiungi coppie finche' serve.
+        target = random.randint(max(lo, len(blocked)), hi)
+        order = all_pairs[:]
+        random.shuffle(order)
+        for cells in order:
+            if len(blocked) >= target:
+                break
+            try_add(cells, target)
+        if lo <= len(blocked) <= hi and \
+           _runs_ok(R, C, blocked, min_run, max_run) and _connected(R, C, blocked):
+            return blocked
+    return None
+
+
+# Template classici fissi ('#' = nera, '.' = bianca), simmetrici a 180 gradi,
+# densita' 15-20%, scelti tra gli schemi generati per riempibilita' (ognuno
+# si completa con il risolutore entro il budget per tentativo) e varieta'.
+_CLASSIC_TEMPLATES = {
+    12: [
+        (
+            "......##...#",
+            "......#....#",
+            "......#.....",
+            "...#....#...",
+            "#....#......",
+            "###....#....",
+            "....#....###",
+            "......#....#",
+            "...#....#...",
+            ".....#......",
+            "#....#......",
+            "#...##......",
+        ),
+        (
+            "....##......",
+            "....#.......",
+            "....#.......",
+            "......##....",
+            "......#....#",
+            "...#.....###",
+            "###.....#...",
+            "#....#......",
+            "....##......",
+            ".......#....",
+            ".......#....",
+            "......##....",
+        ),
+        (
+            "......##....",
+            "......#.....",
+            "......#.....",
+            "....##......",
+            "....#....###",
+            "...#.......#",
+            "#.......#...",
+            "###....#....",
+            "......##....",
+            ".....#......",
+            ".....#......",
+            "....##......",
+        ),
+    ],
+    13: [
+        (
+            "#......#.....",
+            ".......#.....",
+            ".......#.....",
+            ".....##....##",
+            "###.....#....",
+            "...#....#....",
+            "...#.....#...",
+            "....#....#...",
+            "....#.....###",
+            "##....##.....",
+            ".....#.......",
+            ".....#.......",
+            ".....#......#",
+        ),
+        (
+            ".....##.....#",
+            ".....#.......",
+            ".....#.......",
+            "....#...#....",
+            "...#...##....",
+            "...#......###",
+            "#.....#.....#",
+            "###......#...",
+            "....##...#...",
+            "....#...#....",
+            ".......#.....",
+            ".......#.....",
+            "#.....##.....",
+        ),
+        (
+            "#.....##.....",
+            ".......#.....",
+            ".......#.....",
+            "...#.....#...",
+            ".....##.....#",
+            "....#.....###",
+            "....#...#....",
+            "###.....#....",
+            "#.....##.....",
+            "...#.....#...",
+            ".....#.......",
+            ".....#.......",
+            ".....##.....#",
+        ),
+    ],
+}
+
+
+def _blocked_from_rows(rows) -> set:
+    return {(r, c) for r, row in enumerate(rows) for c, ch in enumerate(row) if ch == "#"}
+
+
+def _is_classic_pattern(R: int, C: int, blocked: set, min_run: int, max_run: int) -> bool:
+    return (
+        blocked is not None
+        and all((R - 1 - r, C - 1 - c) in blocked for (r, c) in blocked)
+        and _runs_ok(R, C, blocked, min_run=min_run, max_run=max_run)
+        and _connected(R, C, blocked)
+        and _no_black_blobs(R, C, blocked)
+    )
+
+
+def _classic_candidates(R: int, C: int, min_run: int, max_run: int):
+    """Flusso infinito di mappe classiche per la griglia R x C: prima i
+    template fissi (in ordine casuale, solo quelli validi per i parametri
+    richiesti), poi pattern generati. Come rete di sicurezza, se la
+    generazione classica fallisce ripetutamente si ripiega su gen_pattern:
+    uno schema deve sempre poter uscire."""
+    seen = set()
+
+    def fresh(blocked):
+        if blocked is None:
+            return None
+        key = frozenset(blocked)
+        if key in seen:
+            return None
+        seen.add(key)
+        return blocked
+
+    templates = []
+    if R == C:
+        for rows in _CLASSIC_TEMPLATES.get(R, []):
+            blocked = _blocked_from_rows(rows)
+            if _is_classic_pattern(R, C, blocked, min_run, max_run):
+                templates.append(blocked)
+    random.shuffle(templates)
+    for blocked in templates:
+        yield fresh(blocked)
+
+    failures = 0
+    while True:
+        blocked = gen_classic_pattern(R, C, min_run=min_run, max_run=max_run)
+        blocked = fresh(blocked)
+        if blocked is not None:
+            failures = 0
+            yield blocked
+            continue
+        failures += 1
+        if failures >= 5:
+            failures = 0
+            fallback = gen_pattern(R, C, min_run=min_run, max_run=max_run, restarts=200)
+            fallback = fresh(fallback)
+            if fallback is not None:
+                yield fallback
+
+
 def get_slots(R: int, C: int, blocked: set) -> list:
     slots = []
     for r in range(R):
@@ -471,8 +770,16 @@ def build_italian_crossword(R: int = None, C: int = None, total_budget: float = 
     words_by_len, mask_by_len, full_by_len, group_bounds_by_len = _pool_for_difficulty(difficulty)
     deadline = time.time() + total_budget
     dup_candidate = None
+    # Alta e altissima usano gli schemi classici (template fissi + pattern
+    # generati con simmetria e densita' controllata); le altre difficolta'
+    # restano sul generatore storico.
+    candidates = _classic_candidates(R, C, min_run, max_run) \
+        if difficulty in ("alta", "altissima") else None
     while time.time() < deadline:
-        blocked = gen_pattern(R, C, min_run=min_run, max_run=max_run)
+        if candidates is not None:
+            blocked = next(candidates)
+        else:
+            blocked = gen_pattern(R, C, min_run=min_run, max_run=max_run)
         if not blocked:
             continue
         slots = get_slots(R, C, blocked)
