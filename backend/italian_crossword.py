@@ -3,6 +3,7 @@ import logging
 import math
 import os
 import random
+import re
 import time
 from collections import Counter
 
@@ -18,6 +19,42 @@ _CLUES_SET = None  # set of words that have a real definition
 _CLUE_TEXT = {}  # word -> definition text
 _GENERIC_CLUES = set()  # definition texts shared by >100 words (e.g. proper names)
 _SPECIFIC_SET = set()  # words whose definition is specific, not a generic filler
+_EXCLUDED = set()  # words never used: proper names, entities/acronyms, junk clues
+_GRAMMATICAL = set()  # words whose clue only describes a grammatical form
+
+# Definizioni che descrivono solo la forma grammaticale ("Plurale di porta",
+# "Prima persona singolare dell'indicativo passato remoto di largire"): utili
+# come riempitivo, ma non sono vere definizioni e vanno provate per ultime.
+_GRAMMATICAL_RE = re.compile(
+    r"^(Prima|Seconda|Terza) persona\b"
+    r"|^(Participio|Gerundio|Infinito|Plurale|Femminile|Maschile) (passato|presente|di)\b"
+)
+_ENGLISH_CLUE_RE = re.compile(r"^(The|To|Having|Describing)\b|\bletter\b", re.IGNORECASE)
+_NAME_DIMINUTIVE_RE = re.compile(r"^(Diminutivo|Vezzeggiativo|Accrescitivo) di [A-Z]")
+
+
+def _is_excluded_clue(clue: str) -> bool:
+    """True per definizioni che rendono la parola inutilizzabile in un
+    cruciverba pensato per giocare: nomi propri di persona, enti e sigle
+    (definizione = nome esteso, con le parole chiave maiuscole in fila),
+    definizioni in inglese e residui di markup."""
+    if not clue:
+        return True
+    if clue.startswith("Nome proprio"):
+        return True
+    if "http" in clue or "[[" in clue:
+        return True
+    if _ENGLISH_CLUE_RE.search(clue):
+        return True
+    if _NAME_DIMINUTIVE_RE.match(clue):
+        return True
+    words = [w.strip(".,;:()") for w in clue.split()]
+    content = [w for w in words if len(w) > 2]
+    if len(content) >= 2 and content[0][:1].isupper() and content[1][:1].isupper():
+        caps = [w for w in content if w[:1].isupper()]
+        if len(caps) >= 2 and len(caps) / len(content) > 0.6:
+            return True
+    return False
 
 
 def generic_clue_texts() -> set:
@@ -63,20 +100,28 @@ def _load() -> None:
         counts = Counter(_CLUE_TEXT.values())
         _GENERIC_CLUES.update(t for t, n in counts.items() if n > 100)
         _SPECIFIC_SET.update(w for w, t in _CLUE_TEXT.items() if t not in _GENERIC_CLUES)
+        for w, t in _CLUE_TEXT.items():
+            if _is_excluded_clue(t):
+                _EXCLUDED.add(w)
+            elif _GRAMMATICAL_RE.match(t):
+                _GRAMMATICAL.add(w)
     else:
         _CLUES_SET = set()
+
+    def _real_definition(w):
+        return w in _SPECIFIC_SET and w not in _GRAMMATICAL
 
     _WORDS, _MASK, _FULL, _DEFINED_COUNT = {}, {}, {}, {}
     for k, lst in raw.items():
         L = int(k)
-        defined = [w for w in lst if w in _SPECIFIC_SET]
-        undefined = [w for w in lst if w not in _SPECIFIC_SET]
+        lst = [w for w in lst if w not in _EXCLUDED]
+        defined = [w for w in lst if _real_definition(w)]
+        undefined = [w for w in lst if not _real_definition(w)]
         if len(undefined) > _CAP:
             undefined = random.sample(undefined, _CAP)
         # Le parole con una definizione vera vengono provate per prime dal
-        # risolutore (vedi _attempt): meno "Definizione non disponibile" nel
-        # cruciverba finale, senza perdere la possibilita' di completare lo
-        # schema quando servono anche le altre.
+        # risolutore (vedi _attempt); quelle con la sola descrizione
+        # grammaticale restano come riempitivo di ultima istanza.
         ordered = defined + undefined
         _WORDS[L] = ordered
         _DEFINED_COUNT[L] = len(defined)
@@ -90,39 +135,54 @@ def _load() -> None:
         _DIFFICULTY = {}
 
 
-def _pool_for_difficulty(difficulty: str):
+def _pool_for_difficulty(difficulty: str, widen: bool = False):
     """Return (words_by_len, mask_by_len, full_by_len, group_bounds_by_len).
 
-    Rather than restricting to only the words in a difficulty tier (which starved
-    the solver of enough candidates to actually complete a grid), every length's
-    FULL word list is always available. The words are reordered into up to 4
-    priority groups so the solver tries the best-fitting ones first, falling back
-    to the rest only when a word from the preferred groups can't make the schema work:
-      1. matches the difficulty tier AND has a real definition
-      2. matches the difficulty tier (no definition)
-      3. has a real definition (wrong tier)
-      4. everything else
+    Le parole fuori dalla lista di frequenza (livello "altissima": forme
+    verbali rare, termini tecnici, nomi strani) sono ammesse solo se hanno
+    una definizione vera, e sempre come ultimo gruppo di priorita': prima
+    erano disponibili a ogni difficolta' senza distinzioni e finivano per
+    riempire circa meta' degli schemi anche facili, con definizioni
+    grammaticali o bislacche. Per facilissima e facile non servono affatto
+    (gli schemi si riempiono con le sole parole in lista) e restano fuori.
+    Dentro il pool ammesso, i gruppi di priorita' sono:
+      1. livello giusto (<= difficolta') e definizione vera
+      2. livello giusto, definizione grammaticale
+      3. livello superiore (ma mai altissima) e definizione vera
+      4. livello superiore, definizione grammaticale
+      5. altissima con definizione vera (solo media/alta)
     group_bounds_by_len[L] is the list of cumulative group-end indices into the
     (reordered) word list, used by _attempt to bias its candidate order.
     """
     if difficulty not in _TIER_ORDER:
         difficulty = "alta"
     if difficulty == "altissima" or not _DIFFICULTY:
-        # Nessuna restrizione di livello: la lista e' gia' ordinata "con definizione prima".
+        # Nessuna restrizione di livello: la lista e' gia' ordinata
+        # "definizione vera prima, grammaticale dopo" (vedi _load).
         bounds = {L: [c] for L, c in _DEFINED_COUNT.items()}
         return _WORDS, _MASK, _FULL, bounds
-    if difficulty in _TIER_CACHE:
-        return _TIER_CACHE[difficulty]
+    if (difficulty, widen) in _TIER_CACHE:
+        return _TIER_CACHE[(difficulty, widen)]
 
     tier_idx = _TIER_ORDER.index(difficulty)
     allowed_tiers = set(_TIER_ORDER[: tier_idx + 1])
+    # Gli schemi media/alta sono troppo densi per riempirsi con le sole
+    # parole in lista di frequenza: serve il gruppo 5 come riempitivo.
+    # Per facilissima/facile il gruppo 5 e' solo una rete di sicurezza se
+    # la generazione col pool ristretto si impunta (widen=True).
+    allow_altissima_real = difficulty in ("media", "alta") or widen
 
     words_by_len, mask_by_len, full_by_len, group_bounds_by_len = {}, {}, {}, {}
     for L, lst in _WORDS.items():
-        g1, g2, g3, g4 = [], [], [], []
+        g1, g2, g3, g4, g5 = [], [], [], [], []
         for w in lst:
-            tier_ok = _DIFFICULTY.get(w, "altissima") in allowed_tiers
-            defined = w in _SPECIFIC_SET
+            tier = _DIFFICULTY.get(w, "altissima")
+            defined = w in _SPECIFIC_SET and w not in _GRAMMATICAL
+            if tier == "altissima":
+                if allow_altissima_real and defined:
+                    g5.append(w)
+                continue
+            tier_ok = tier in allowed_tiers
             if tier_ok and defined:
                 g1.append(w)
             elif tier_ok:
@@ -131,13 +191,18 @@ def _pool_for_difficulty(difficulty: str):
                 g3.append(w)
             else:
                 g4.append(w)
-        ordered = g1 + g2 + g3 + g4
+        ordered = g1 + g2 + g3 + g4 + g5
         words_by_len[L] = ordered
-        group_bounds_by_len[L] = [len(g1), len(g1) + len(g2), len(g1) + len(g2) + len(g3)]
+        group_bounds_by_len[L] = [
+            len(g1),
+            len(g1) + len(g2),
+            len(g1) + len(g2) + len(g3),
+            len(g1) + len(g2) + len(g3) + len(g4),
+        ]
         mask_by_len[L], full_by_len[L] = _build_tables(ordered)
 
     result = (words_by_len, mask_by_len, full_by_len, group_bounds_by_len)
-    _TIER_CACHE[difficulty] = result
+    _TIER_CACHE[(difficulty, widen)] = result
     return result
 
 
@@ -767,15 +832,47 @@ def build_italian_crossword(R: int = None, C: int = None, total_budget: float = 
     size = _GRID_SIZE_BY_DIFFICULTY.get(difficulty, 13)
     R = R or size
     C = C or size
+    if difficulty in ("facilissima", "facile"):
+        # Schemi radi: meglio provare tanti pattern in fretta che insistere
+        # su uno difficile col pool ristretto.
+        per_solve = min(per_solve, 1.0)
     words_by_len, mask_by_len, full_by_len, group_bounds_by_len = _pool_for_difficulty(difficulty)
-    deadline = time.time() + total_budget
+    start = time.time()
+    deadline = start + total_budget
     dup_candidate = None
+    # Per media/alta il riempitivo fuori lista e' inevitabile (vedi
+    # _pool_for_difficulty), ma la sua quota varia molto da schema a schema:
+    # entro una finestra breve si generano piu' candidati e si tiene il piu'
+    # pulito, invece del primo che capita.
+    quality_window = difficulty in ("media", "alta")
+    soft_deadline = start + min(12.0, total_budget)
+    widened = False
+    best_candidate = None
+    best_score = None
     # Alta e altissima usano gli schemi classici (template fissi + pattern
     # generati con simmetria e densita' controllata); le altre difficolta'
     # restano sul generatore storico.
     candidates = _classic_candidates(R, C, min_run, max_run) \
         if difficulty in ("alta", "altissima") else None
     while time.time() < deadline:
+        if quality_window and best_candidate is not None and time.time() >= soft_deadline:
+            break
+        if (
+            not quality_window
+            and not widened
+            and difficulty in ("facilissima", "facile")
+            and time.time() - start > 15.0
+        ):
+            # Rete di sicurezza: col pool ristretto la generazione si e'
+            # impuntata, si ammette il riempitivo fuori lista (definizioni
+            # vere) pur di consegnare uno schema in tempi ragionevoli.
+            logger.warning(
+                "Widening word pool for %s after %.1fs without a puzzle",
+                difficulty, time.time() - start,
+            )
+            words_by_len, mask_by_len, full_by_len, group_bounds_by_len = \
+                _pool_for_difficulty(difficulty, widen=True)
+            widened = True
         if candidates is not None:
             blocked = next(candidates)
         else:
@@ -798,8 +895,22 @@ def build_italian_crossword(R: int = None, C: int = None, total_budget: float = 
             # Obiettivo: nessuna definizione duplicata nello stesso schema.
             # Se il primo schema trovato ne ha, lo teniamo da parte e
             # riproviamo finche' c'e' budget; alla peggio vale quello.
-            texts = [_CLUE_TEXT.get(e["answer"], "") for e in puzzle["across"] + puzzle["down"]]
-            if len(texts) == len(set(texts)):
+            entries = puzzle["across"] + puzzle["down"]
+            texts = [_CLUE_TEXT.get(e["answer"], "") for e in entries]
+            duplicates = len(texts) - len(set(texts))
+            if quality_window:
+                junk = sum(
+                    1 for e in entries
+                    if (_DIFFICULTY or {}).get(e["answer"], "altissima") == "altissima"
+                    or e["answer"] in _GRAMMATICAL
+                )
+                score = junk + 1000 * duplicates
+                if best_score is None or score < best_score:
+                    best_candidate, best_score = puzzle, score
+                if duplicates == 0 and junk <= 0.30 * len(entries):
+                    break
+                continue
+            if duplicates == 0:
                 logger.info(
                     "Built %sx%s difficulty=%s words=%s duplicates=0 in %.1fs",
                     R, C, difficulty, len(texts), time.time() - (deadline - total_budget),
@@ -807,6 +918,13 @@ def build_italian_crossword(R: int = None, C: int = None, total_budget: float = 
                 return puzzle
             if dup_candidate is None:
                 dup_candidate = puzzle
+    if best_candidate is not None:
+        logger.info(
+            "Built %sx%s difficulty=%s words=%s junk_score=%s in %.1fs",
+            R, C, difficulty, len(best_candidate["across"]) + len(best_candidate["down"]),
+            best_score, time.time() - start,
+        )
+        return best_candidate
     if dup_candidate is not None:
         logger.warning("Returning puzzle with duplicated clue texts for %sx%s difficulty=%s", R, C, difficulty)
     return dup_candidate
